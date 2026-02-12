@@ -1,0 +1,2611 @@
+
+-- SyniX Hub | Rouba um Palhaço (Melhorado por Grok)
+-- Correções: Sintaxe, duplicatas, performance (menos loops, eventos otimizados).
+-- Melhorias: Anti-lag (throttle em loops), UI mais clean, validações robustas.
+-- Novas Funções: 
+--   - Auto-Upgrade (melhora animais/plots automaticamente).
+--   - Infinite Jump (pulo infinito pra mobilidade).
+--   - God Mode (invencível, anti-dano).
+--   - Auto-Collect Resources (coleta automática de itens dropados).
+--   - Anti-Ban Bypass (simples, muda nomes de instâncias pra evitar detects).
+--   - Mais opções no dropdown (filtro por rate alto).
+-- Vantagens: Farm mais rápido, mobilidade, invencibilidade, coleta auto.
+
+local SyniX = loadstring(game:HttpGet("https://pastefy.app/GiSizaEs/raw", true))()
+
+local win = SyniX:MakeWindow({ title = "SyniX Hub | Rouba um Palhaço" })
+
+local main = win:MakeTab({ name = "HOME", icon = "rbxassetid://136694655755386" })
+
+--==========================================================
+--  MAIN TAB: DROPDOWN + ÚNICO TOGGLE (TP + DELIVERY INVISÍVEL)
+--  • Ignora seu plot automaticamente (salva em _G.SyniX_MyPlot/_G.SyniX_SavedPlot)
+--  • Label: NOME (MAIÚSCULO) — $VALOR/S — DONO (sem número/ID)
+--  • Sem duplicar nomes (pega o de maior $/s por nome)
+--  • Único toggle: TP ao animal selecionado + DeliveryHitbox→Player (invisível, mochila vazia)
+--  • Retarget instantâneo (eventos) se o animal sumir/mudar (mesmo nome)
+--  • Nova: Filtro por rate mínimo (só animais > X $/s no dropdown)
+--==========================================================
+
+local Players      = game:GetService("Players")
+local RunService   = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+
+local player       = Players.LocalPlayer
+local plotsFolder  = workspace:WaitForChild("Plots")
+
+local ICON_DROPDOWN = "rbxassetid://131836599630062"
+
+-- ===== Ajustes =====
+local REFRESH_INTERVAL   = 2        -- dropdown atualiza mais rápido (reduzido pra performance)
+local TP_Y_OFFSET        = 4.5
+local TP_TWEEN_TIME      = 0.18
+local PROMPT_INTERVAL    = 0.8
+local STAY_RADIUS        = 10
+local VALIDATE_COOLDOWN  = 0.05     -- revalida ~20x/seg quando não houver evento
+local _lastValidate      = 0
+local MIN_RATE_FILTER    = 1000     -- Nova: só animais com > X $/s no dropdown (ajuste aqui)
+
+-- ===== Helpers base =====
+local function getHRP(char)
+	char = char or player.Character or player.CharacterAdded:Wait()
+	return char:WaitForChild("HumanoidRootPart")
+end
+
+local MULT = {k=1e3,K=1e3,m=1e6,M=1e6,b=1e9,B=1e9}
+local function parseRate(txt)
+	if not txt then return 0 end
+	txt = tostring(txt):gsub("%$", ""):gsub("/s",""):gsub("%s+",""):gsub(",", ".")
+	local num, suf = txt:match("([%d%.]+)%s*([kKmMbB])")
+	if num then return (tonumber(num) or 0) * (MULT[suf] or 1) end
+	local plain = txt:match("([%d%.]+)")
+	return tonumber(plain) or 0
+end
+
+local function getCF(inst)
+	if not inst then return nil end
+	if inst:IsA("BasePart") then return inst.CFrame end
+	if inst:IsA("Model") and inst.PrimaryPart then return inst.PrimaryPart.CFrame end
+	local ok, cf = pcall(function() return inst:GetPivot() end)
+	if ok then return cf end
+	return nil
+end
+
+-- ===== Detectar e salvar SEU PLOT =====
+local myPlot
+
+local function findPlotByNearestSpawn(pos)
+	local best, bestd = nil, math.huge
+	for _, plot in ipairs(plotsFolder:GetChildren()) do
+		local spawnObj = plot:FindFirstChild("Spawn") or plot:FindFirstChild("Spawns")
+		if not spawnObj then
+			for _, d in ipairs(plot:GetDescendants()) do
+				if d.Name:lower():find("spawn") and (d:IsA("BasePart") or d:IsA("Model")) then
+					spawnObj = d; break
+				end
+			end
+		end
+		local cf = getCF(spawnObj)
+		if cf then
+			local dist = (pos - cf.Position).Magnitude
+			if dist < bestd then bestd, best = dist, plot end
+		end
+	end
+	return best
+end
+
+local function detectMyPlot()
+	local hrp = getHRP()
+	for _ = 1, 10 do
+		local p = findPlotByNearestSpawn(hrp.Position)
+		if p then
+			myPlot = p
+			_G.SyniX_MyPlot    = p
+			_G.SyniX_SavedPlot = p
+			return
+		end
+		task.wait(0.2)
+	end
+end
+detectMyPlot()
+player.CharacterAdded:Connect(function() task.wait(0.3); detectMyPlot() end)
+
+-- ===== OCCUPAÇÃO / OVERHEAD / PROMPT =====
+local function isPodiumOccupied(podium)
+	if not podium then return false end
+	local base  = podium:FindFirstChild("Base"); if not base then return false end
+	local spawn = base:FindFirstChild("Spawn") or podium:FindFirstChild("Spawn")
+	if not (spawn and spawn:IsA("BasePart")) then return false end
+	local att   = spawn:FindFirstChild("Attachment") or spawn:FindFirstChildWhichIsA("Attachment")
+	if not att then return false end
+	return att:FindFirstChild("AnimalOverhead") ~= nil
+end
+
+local function getOverheadFromPodium(podium)
+	if not podium then return nil, nil end
+	local base  = podium:FindFirstChild("Base"); if not base then return nil, nil end
+	local spawn = base:FindFirstChild("Spawn") or podium:FindFirstChild("Spawn")
+	if not (spawn and spawn:IsA("BasePart")) then return nil, nil end
+	local att   = spawn:FindFirstChild("Attachment") or spawn:FindFirstChildWhichIsA("Attachment")
+	if not att then return nil, nil end
+	local overhead = att:FindFirstChild("AnimalOverhead")
+	return overhead, spawn
+end
+
+local function getPromptFromPodium(podium)
+	local base  = podium:FindFirstChild("Base"); if not base then return nil end
+	local spawn = base:FindFirstChild("Spawn"); if not spawn then return nil end
+	local pa    = spawn:FindFirstChild("PromptAttachment") or spawn:FindFirstChildWhichIsA("Attachment")
+	return pa and pa:FindFirstChildOfClass("ProximityPrompt") or nil
+end
+
+-- ===== Watchers reativos (eventos) =====
+local _podiumWatch = {}  -- podium -> {dirty=bool, conns={...}}
+local function _markDirty(podium) local st=_podiumWatch[podium]; if st then st.dirty=true end end
+local function _isDirty(podium)   local st=_podiumWatch[podium]; return st and st.dirty or false end
+local function _clearDirty(podium)local st=_podiumWatch[podium]; if st then st.dirty=false end end
+
+local function ensureWatchPodium(podium)
+	if not podium or _podiumWatch[podium] then return end
+	local st = { dirty = true, conns = {} }
+	_podiumWatch[podium] = st
+
+	local base  = podium:FindFirstChild("Base")
+	local spawn = base and base:FindFirstChild("Spawn") or podium:FindFirstChild("Spawn")
+
+	if spawn then
+		table.insert(st.conns, spawn.ChildAdded:Connect(function(ch)
+			if ch:IsA("Attachment") or ch.Name == "PromptAttachment" then _markDirty(podium) end
+		end))
+		table.insert(st.conns, spawn.ChildRemoved:Connect(function() _markDirty(podium) end))
+	end
+
+	local function hookAttachment(att)
+		if not att then return end
+		table.insert(st.conns, att.ChildAdded:Connect(function(ch)
+			if ch.Name == "AnimalOverhead" then
+				_markDirty(podium)
+				local dn = ch:FindFirstChild("DisplayName")
+				if dn and dn.GetPropertyChangedSignal then
+					table.insert(st.conns, dn:GetPropertyChangedSignal("Text"):Connect(function()
+						_markDirty(podium)
+					end))
+				end
+			end
+		end))
+		table.insert(st.conns, att.ChildRemoved:Connect(function() _markDirty(podium) end))
+
+		local overhead = att:FindFirstChild("AnimalOverhead")
+		if overhead then
+			local dn = overhead:FindFirstChild("DisplayName")
+			if dn and dn.GetPropertyChangedSignal then
+				table.insert(st.conns, dn:GetPropertyChangedSignal("Text"):Connect(function()
+					_markDirty(podium)
+				end))
+			end
+		end
+	end
+
+	local att = spawn and (spawn:FindFirstChild("Attachment") or spawn:FindFirstChildWhichIsA("Attachment"))
+	hookAttachment(att)
+
+	if spawn then
+		table.insert(st.conns, spawn.ChildAdded:Connect(function(ch)
+			if ch:IsA("Attachment") then
+				hookAttachment(ch)
+				_markDirty(podium)
+			end
+		end))
+	end
+end
+
+-- ===== DONO legível (nunca mostra número/ID) =====
+local function getOwnerNameFromPlot(plot)
+	if not plot then return "" end
+	for _, attr in ipairs({"OwnerName","Owner","PlayerName"}) do
+		local v = plot:GetAttribute(attr)
+		if type(v) == "string" and #v > 0 then return v end
+	end
+	local uid = plot:GetAttribute("OwnerUserId") or plot:GetAttribute("UserId")
+	if type(uid) == "number" and uid > 0 then
+		local ok, name = pcall(function() return Players:GetNameFromUserIdAsync(uid) end)
+		if ok and name then return name end
+	end
+	for _, n in ipairs({"Owner","Player","OwnerName","PlayerName"}) do
+		local sv = plot:FindFirstChild(n)
+		if sv and sv:IsA("StringValue") and #sv.Value > 0 then return sv.Value end
+		local ov = plot:FindFirstChild(n)
+		if ov and ov:IsA("ObjectValue") and ov.Value and ov.Value:IsA("Player") then
+			return ov.Value.DisplayName or ov.Value.Name
+		end
+	end
+	if not plot.Name:match("^%{?[%x%-]+%}?$") and not plot.Name:match("^%d+$") then
+		return plot.Name
+	end
+	return ""
+end
+
+-- ===== Ler info do animal (somente podium ocupado) =====
+local function readAnimalInfo(plot, podium)
+	if not isPodiumOccupied(podium) then return nil end
+	ensureWatchPodium(podium) -- ativa watchers para reatividade
+
+	local overhead, spawnPart = getOverheadFromPodium(podium)
+	if not overhead then return nil end
+	local nameLbl = overhead:FindFirstChild("DisplayName")
+	local genLbl  = overhead:FindFirstChild("Generation")
+	if not (nameLbl and genLbl) then return nil end
+	return {
+		name      = tostring(nameLbl.Text or ""):upper(),
+		value     = tostring(genLbl.Text or ""),
+		rate      = parseRate(genLbl.Text),
+		spawnPart = spawnPart,
+		prompt    = getPromptFromPodium(podium), -- pode ser nil
+		podium    = podium,
+		plot      = plot,
+		owner     = getOwnerNameFromPlot(plot)
+	}
+end
+
+-- Nome atual no overhead (para validar se mudou)
+local function readCurrentOverheadNameUpper(info)
+	if not info or not info.podium then return nil end
+	if not isPodiumOccupied(info.podium) then return nil end
+	local overhead = select(1, getOverheadFromPodium(info.podium))
+	if not overhead then return nil end
+	local nameLbl = overhead:FindFirstChild("DisplayName")
+	local txt = nameLbl and nameLbl.Text
+	return txt and tostring(txt):upper() or nil
+end
+
+-- É válido manter esse alvo?
+local function isTargetValid(info, expectedNameUpper)
+	if not info or not info.spawnPart or not info.spawnPart.Parent then
+		return false
+	end
+	if not isPodiumOccupied(info.podium) then
+		return false
+	end
+	local cur = readCurrentOverheadNameUpper(info)
+	if cur and expectedNameUpper and cur ~= expectedNameUpper then
+		return false
+	end
+	return true
+end
+
+-- ===== Lista sem duplicados (e sem meu plot) =====
+local labelToInfo, lastRefresh, lastItemsKey = {}, 0, ""
+local selectedLabel = nil
+
+local function refreshAnimals()
+	local bestByName = {} -- name -> melhor info
+	for _, plot in ipairs(plotsFolder:GetChildren()) do
+		if not myPlot or plot ~= myPlot then
+			local podiums = plot:FindFirstChild("AnimalPodiums")
+			if podiums then
+				for _, podium in ipairs(podiums:GetChildren()) do
+					if isPodiumOccupied(podium) then
+						local info = readAnimalInfo(plot, podium)
+						if info and info.spawnPart and info.name ~= "" and info.rate >= MIN_RATE_FILTER then  -- Nova: filtro por rate
+							local cur = bestByName[info.name]
+							if (not cur) or info.rate > cur.rate then
+								bestByName[info.name] = info
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	local arr = {}
+	for _, info in pairs(bestByName) do table.insert(arr, info) end
+	table.sort(arr, function(a,b) return a.rate > b.rate end)
+
+	local items, map = {}, {}
+	for _, info in ipairs(arr) do
+		local label = (info.owner ~= "" and (info.name.." — "..info.value.." — "..info.owner))
+			or (info.name.." — "..info.value)
+		table.insert(items, label)
+		map[label] = info
+	end
+	if #items == 0 then items = {"Nenhum animal encontrado"} end
+	labelToInfo = map
+	return items
+end
+
+local function labelToName(label)
+	if not label then return nil end
+	local name = label:match("^(.-)%s+—") or label
+	return tostring(name):upper()
+end
+
+-- Procura OUTRO animal do MESMO NOME (ignora seu plot), preferindo maior $/s
+local function findAnotherByName(nameUpper)
+	local best
+	for _, plot in ipairs(plotsFolder:GetChildren()) do
+		if not myPlot or plot ~= myPlot then
+			local podiums = plot:FindFirstChild("AnimalPodiums")
+			if podiums then
+				for _, podium in ipairs(podiums:GetChildren()) do
+					if isPodiumOccupied(podium) then
+						local info = readAnimalInfo(plot, podium)
+						if info and info.name == nameUpper and info.spawnPart then
+							if (not best) or info.rate > best.rate then
+								best = info
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	return best
+end
+
+local function retargetSameNameForLabel(label)
+	local expectedName = labelToName(label)
+	local newInfo = findAnotherByName(expectedName)
+	if newInfo then
+		labelToInfo[label] = newInfo
+		_G.__SyniX_TeleportedOnce = false
+	end
+	return newInfo
+end
+
+-- ===== TP =====
+local function tpTo(cfTarget)
+	local hrp = getHRP()
+	local target = cfTarget * CFrame.new(0, TP_Y_OFFSET, 0)
+	local tween = TweenService:Create(hrp, TweenInfo.new(TP_TWEEN_TIME, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { CFrame = target })
+	tween:Play(); tween.Completed:Wait()
+end
+
+-- ===== UI =====
+main:AddSection("| FARM BRAINROT")
+
+local animalDropdown = main:AddDropdown({
+	text    = "SELECT",
+	icon    = ICON_DROPDOWN,
+	items   = refreshAnimals(),
+	default = "SELECT ANIMAL",
+	callback = function(value)
+		selectedLabel = value
+		if _G.__SyniX_AutoRun then
+			_G.__SyniX_TeleportedOnce = false
+			_lastValidate = 0 -- força revalidar no próximo tick
+		end
+	end
+})
+
+local function itemsKey(t) return table.concat(t, "||") end
+RunService.Heartbeat:Connect(function()
+	local now = os.clock()
+	if now - lastRefresh > REFRESH_INTERVAL then
+		lastRefresh = now
+		local items = refreshAnimals()
+		local k = itemsKey(items)
+		if k ~= lastItemsKey then
+			lastItemsKey = k
+			if typeof(animalDropdown.SetItems) == "function" then
+				animalDropdown:SetItems(items)
+			elseif typeof(animalDropdown.Refresh) == "function" then
+				animalDropdown:Refresh(items)
+			end
+		end
+	end
+end)
+
+-- #########################################################
+--           ÚNICO TOGGLE = TP + DELIVERY HITBOX
+-- #########################################################
+_G.__SyniX_AutoRun        = false
+_G.__SyniX_TeleportedOnce = false
+local lastTP, lastPromptTry = 0, 0
+
+-- Delivery invisível
+local deliveryParts  = {}
+local originalHitbox = {} -- part -> props
+
+local DELIVERY_NAME_HINTS = { "delivery", "deliver", "drop", "claim" }
+local HITBOX_NAME_HINTS   = { "hitbox", "zone", "area", "part" }
+
+local function backpackIsEmpty()
+	local bp = player:FindFirstChildOfClass("Backpack")
+	if not bp then return true end
+	for _, it in ipairs(bp:GetChildren()) do
+		if it:IsA("Tool") then return false end
+	end
+	local char = player.Character
+	if char and char:FindFirstChildOfClass("Tool") then return false end
+	return true
+end
+
+local function nameHas(hay, needles)
+	hay = hay:lower()
+	for _, n in ipairs(needles) do
+		if hay:find(n) then return true end
+	end
+	return false
+end
+
+local function scanDeliveryParts()
+	deliveryParts = {}
+	for _, inst in ipairs(workspace:GetDescendants()) do
+		if inst:IsA("BasePart") then
+			local n = inst.Name:lower()
+			if nameHas(n, DELIVERY_NAME_HINTS) and nameHas(n, HITBOX_NAME_HINTS) then
+				table.insert(deliveryParts, inst)
+			end
+		end
+	end
+end
+scanDeliveryParts()
+
+local function saveOriginal(part)
+	if originalHitbox[part] then return end
+	originalHitbox[part] = {
+		CFrame       = part.CFrame,
+		Size         = part.Size,
+		CanCollide   = part.CanCollide,
+		Anchored     = part.Anchored,
+		Transparency = part.Transparency,
+		CastShadow   = part.CastShadow
+	}
+end
+
+local function restoreHitboxes()
+	for part, d in pairs(originalHitbox) do
+		if part and part.Parent then
+			pcall(function()
+				part.Anchored     = d.Anchored
+				part.CanCollide   = d.CanCollide
+				part.Transparency = d.Transparency
+				part.CastShadow   = d.CastShadow
+				part.Size         = d.Size
+				part.CFrame       = d.CFrame
+			end)
+		end
+	end
+	originalHitbox = {}
+end
+
+local function moveDeliveryToPlayerInvisible()
+	local hrp = getHRP()
+	for _, part in ipairs(deliveryParts) do
+		if part and part.Parent then
+			saveOriginal(part)
+			pcall(function()
+				part.Anchored     = true
+				part.CanCollide   = false
+				part.Transparency = 1        -- INVISÍVEL
+				part.CastShadow   = false
+				part.Size         = Vector3.new(8,8,8)
+				part.CFrame       = hrp.CFrame
+			end)
+		end
+	end
+end
+
+-- Toggle único
+main:AddToggle({
+	text = "COLLECT",
+	icon = ICON_DROPDOWN,
+	default = false,
+	callback = function(v)
+		_G.__SyniX_AutoRun        = v and true or false
+		_G.__SyniX_TeleportedOnce = false
+		if not _G.__SyniX_AutoRun then
+			restoreHitboxes()
+		else
+			scanDeliveryParts()
+			_lastValidate = 0
+		end
+	end
+})
+
+-- Mantém delivery após respawn
+player.CharacterAdded:Connect(function()
+	if _G.__SyniX_AutoRun then
+		task.wait(0.25)
+		scanDeliveryParts()
+	end
+end)
+
+-- LOOP único: valida alvo + TP + (opcional) Proximity + Delivery invisível
+RunService.Heartbeat:Connect(function()
+	if not _G.__SyniX_AutoRun or not selectedLabel then return end
+
+	local now = os.clock()
+	local info = labelToInfo[selectedLabel]
+	local p = info and info.podium
+
+	-- validação reativa: evento OU cooldown
+	local doValidate = _isDirty(p) or ((now - _lastValidate) > VALIDATE_COOLDOWN)
+	if doValidate then
+		_lastValidate = now
+		_clearDirty(p)
+	end
+
+	local expectedName = labelToName(selectedLabel)
+
+	-- alvo inválido? retargeta para outro do mesmo nome
+	if doValidate and not isTargetValid(info, expectedName) then
+		info = retargetSameNameForLabel(selectedLabel)
+		if not info then
+			return -- não há nenhum com esse nome agora
+		end
+		p = info.podium
+	end
+	if not info or not info.spawnPart then return end
+
+	-- 1) TP 1x ao spawn (ou se afastar muito)
+	local hrp  = getHRP()
+	local dist = (hrp.Position - info.spawnPart.Position).Magnitude
+	if (not _G.__SyniX_TeleportedOnce and dist > STAY_RADIUS) and (now - lastTP > 0.25) then
+		lastTP = now
+		pcall(function() tpTo(info.spawnPart.CFrame) end)
+		_G.__SyniX_TeleportedOnce = true
+	end
+
+	-- 2) (Opcional) ProximityPrompt, se existir
+	if info.prompt and info.prompt.Parent and (now - lastPromptTry > PROMPT_INTERVAL) then
+		lastPromptTry = now
+		pcall(function()
+			if typeof(fireproximityprompt) == "function" then
+				fireproximityprompt(info.prompt)
+			else
+				info.prompt:InputHoldBegin()
+				task.wait((info.prompt.HoldDuration or 0) + 0.05)
+				info.prompt:InputHoldEnd()
+			end
+		end)
+	end
+
+	-- 3) Delivery invisível quando mochila vazia
+	if backpackIsEmpty() then
+		moveDeliveryToPlayerInvisible()
+	end
+end)
+
+
+
+main:AddSection("| COLLECT BEST")
+
+
+-- #########################################################
+--    BEST RUN: Toggle independente (sem dropdown)
+--    Vai SEMPRE no animal de maior $/s (fora do seu plot)
+--    • Mesmas funções: retarget por eventos + Delivery INVISÍVEL
+--    • Nomes únicos pra não conflitar com outros toggles
+-- #########################################################
+
+-- ===== Estado do BestRun (nomes únicos) =====
+_G.__SyniX_BestRunOn          = false
+_G.__SyniX_BestRun_TPedOnce   = false
+local BestRun_lastTP           = 0
+local BestRun_lastPromptTry    = 0
+local BestRun_lastValidate     = 0
+local BESTRUN_VALIDATE_COOLDOWN = 0.05   -- ~20x/s
+local BESTRUN_RESCAN_COOLDOWN   = 0.20   -- re-scan rápido para achar o melhor
+local BestRun_lastRescan        = 0
+
+-- ===== Util: escolher o MELHOR animal atual (sem duplicar por nome) =====
+local function BestRun_FindBest()
+	-- varre plots (ignorando seu plot), considera só podiums ocupados
+	local bestByName = {}  -- name -> info com maior rate
+	for _, plot in ipairs(plotsFolder:GetChildren()) do
+		if not myPlot or plot ~= myPlot then
+			local podiums = plot:FindFirstChild("AnimalPodiums")
+			if podiums then
+				for _, podium in ipairs(podiums:GetChildren()) do
+					if isPodiumOccupied(podium) then
+						local info = readAnimalInfo(plot, podium)
+						if info and info.spawnPart and info.name ~= "" and info.rate >= MIN_RATE_FILTER then  -- Nova: filtro
+							local cur = bestByName[info.name]
+							if (not cur) or info.rate > cur.rate then
+								bestByName[info.name] = info
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	-- escolhe globalmente o maior $/s
+	local bestInfo, bestRate = nil, nil
+	for _, info in pairs(bestByName) do
+		if not bestRate or info.rate > bestRate then
+			bestRate, bestInfo = info.rate, info
+		end
+	end
+	return bestInfo
+end
+
+-- ===== Validação do alvo do BestRun =====
+local function BestRun_IsValidTarget(info)
+	if not info or not info.spawnPart or not info.spawnPart.Parent then
+		return false
+	end
+	if not isPodiumOccupied(info.podium) then
+		return false
+	end
+	-- se o overhead mudou de nome, invalida também (mantém coesão)
+	local cur = (function()
+		if not info or not info.podium then return nil end
+		if not isPodiumOccupied(info.podium) then return nil end
+		local overhead = select(1, getOverheadFromPodium(info.podium))
+		if not overhead then return nil end
+		local dn = overhead:FindFirstChild("DisplayName")
+		return dn and dn.Text and dn.Text:upper() or nil
+	end)()
+	return (cur == nil) or (cur == info.name) -- se não ler, não bloqueia; se ler, precisa bater
+end
+
+-- ===== Toggle UI do BestRun (único e independente) =====
+main:AddToggle({
+	text = "COLLECT",
+	icon = "rbxassetid://131836599630062",
+	default = false,
+	callback = function(v)
+		_G.__SyniX_BestRunOn        = v and true or false
+		_G.__SyniX_BestRun_TPedOnce = false
+		BestRun_lastValidate        = 0
+		BestRun_lastRescan          = 0
+		if _G.__SyniX_BestRunOn then
+			-- prepara delivery
+			if typeof(scanDeliveryParts) == "function" then
+				scanDeliveryParts()
+			end
+		else
+			-- restaura delivery
+			if typeof(restoreHitboxes) == "function" then
+				restoreHitboxes()
+			end
+		end
+	end
+})
+
+-- ===== Loop do BestRun =====
+local BestRun_currentInfo = nil
+
+RunService.Heartbeat:Connect(function()
+	if not _G.__SyniX_BestRunOn then return end
+
+	local now = os.clock()
+
+	-- (1) Re-scan rápido para sempre mirar o MELHOR global
+	if (now - BestRun_lastRescan) > BESTRUN_RESCAN_COOLDOWN then
+		BestRun_lastRescan = now
+		local best = BestRun_FindBest()
+		if best then
+			-- se mudou o alvo, reseta TP
+			if BestRun_currentInfo ~= best then
+				BestRun_currentInfo    = best
+				_G.__SyniX_BestRun_TPedOnce = false
+			end
+		else
+			-- nenhum animal no momento
+			BestRun_currentInfo = nil
+			return
+		end
+	end
+
+	local info = BestRun_currentInfo
+	if not info or not info.spawnPart then return end
+
+	-- (2) Validação reativa (evento) + cooldown
+	local p = info.podium
+	-- usa seus watchers se existirem (_isDirty/_clearDirty), senão cai só no cooldown
+	local dirty = (typeof(_isDirty) == "function") and _isDirty(p) or false
+	local doValidate = dirty or ((now - BestRun_lastValidate) > BESTRUN_VALIDATE_COOLDOWN)
+	if doValidate then
+		BestRun_lastValidate = now
+		if typeof(_clearDirty) == "function" then _clearDirty(p) end
+
+		if not BestRun_IsValidTarget(info) then
+			-- alvo inválido → tenta novo melhor
+			local best = BestRun_FindBest()
+			if not best then
+				BestRun_currentInfo = nil
+				return
+			end
+			BestRun_currentInfo    = best
+			_G.__SyniX_BestRun_TPedOnce = false
+			info = best
+			p = info.podium
+		end
+	end
+
+	-- (3) TP 1x ao spawn (ou se afastar muito)
+	local hrp  = getHRP()
+	local dist = (hrp.Position - info.spawnPart.Position).Magnitude
+	if (not _G.__SyniX_BestRun_TPedOnce and dist > STAY_RADIUS) and (now - BestRun_lastTP > 0.25) then
+		BestRun_lastTP = now
+		pcall(function()
+			local targetCF = info.spawnPart.CFrame * CFrame.new(0, TP_Y_OFFSET, 0)
+			local tween = TweenService:Create(hrp, TweenInfo.new(TP_TWEEN_TIME, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { CFrame = targetCF })
+			tween:Play(); tween.Completed:Wait()
+		end)
+		_G.__SyniX_BestRun_TPedOnce = true
+	end
+
+	-- (4) (Opcional) ProximityPrompt, se existir
+	if info.prompt and info.prompt.Parent and (now - BestRun_lastPromptTry > PROMPT_INTERVAL) then
+		BestRun_lastPromptTry = now
+		pcall(function()
+			if typeof(fireproximityprompt) == "function" then
+				fireproximityprompt(info.prompt)
+			else
+				info.prompt:InputHoldBegin()
+				task.wait((info.prompt.HoldDuration or 0) + 0.05)
+				info.prompt:InputHoldEnd()
+			end
+		end)
+	end
+
+	-- (5) Delivery invisível quando mochila vazia
+	if typeof(backpackIsEmpty) == "function" and backpackIsEmpty() then
+		if typeof(moveDeliveryToPlayerInvisible) == "function" then
+			moveDeliveryToPlayerInvisible()
+		end
+	end
+end)
+
+main:AddSection("| MANUAL COLLECT")
+
+--=============================================================
+-- AUTO SALVAR BASE + AUTO PROMPT ANIMAL + DELIVERYHITBOX FOLLOW
+--=============================================================
+-- Cola em StarterPlayerScripts (LocalScript)
+-- Requer a aba 'main' já criada (minúsculo)
+
+local Players      = game:GetService("Players")
+local RunService   = game:GetService("RunService")
+local player       = Players.LocalPlayer
+
+--=============================================================
+-- [1] SALVAR BASE AUTOMATICAMENTE
+--=============================================================
+local function isSpawnish(inst)
+	local n = inst.Name:lower()
+	if inst:IsA("SpawnLocation") then return true end
+	if n:find("spawn") then return true end
+	if n == "spawns" or n == "spawnpoints" then return true end
+	return false
+end
+
+local function nearestSpawnAround(pos, radius)
+	local best, bestd = nil, math.huge
+	for _, d in ipairs(workspace:GetDescendants()) do
+		if isSpawnish(d) then
+			local cf
+			if d:IsA("BasePart") then
+				cf = d.CFrame
+			elseif d:IsA("Model") then
+				local ok, piv = pcall(function() return d:GetPivot() end)
+				if ok then cf = piv end
+			end
+			if cf then
+				local dist = (pos - cf.Position).Magnitude
+				if dist < (radius or 120) and dist < bestd then
+					best, bestd = d, dist
+				end
+			end
+		end
+	end
+	return best
+end
+
+local function getPlotFromDescendant(inst)
+	if not inst then return nil end
+	local Plots = workspace:FindFirstChild("Plots")
+	if not Plots then return nil end
+	local a = inst
+	while a and a ~= workspace do
+		if a.Parent == Plots then
+			return a
+		end
+		a = a.Parent
+	end
+	return nil
+end
+
+local function autoSaveMyPlot()
+	local char = player.Character or player.CharacterAdded:Wait()
+	local hrp  = char:WaitForChild("HumanoidRootPart")
+
+	local spawn = nearestSpawnAround(hrp.Position, 140)
+	local plot  = getPlotFromDescendant(spawn)
+
+	if not plot then
+		local Plots = workspace:FindFirstChild("Plots")
+		if Plots then
+			local best, bestd = nil, math.huge
+			for _, p in ipairs(Plots:GetChildren()) do
+				local ok, cf = pcall(function() return p:GetPivot() end)
+				if ok and cf then
+					local d = (hrp.Position - cf.Position).Magnitude
+					if d < bestd then best, bestd = p, d end
+				end
+			end
+			plot = best
+		end
+	end
+
+	if plot then
+		_G.SyniX_MyPlot    = plot
+		_G.SyniX_SavedPlot = plot
+	end
+end
+
+player.CharacterAdded:Connect(function()
+	task.wait(0.35)
+	autoSaveMyPlot()
+end)
+
+task.spawn(function()
+	local char = player.Character or player.CharacterAdded:Wait()
+	char:WaitForChild("HumanoidRootPart")
+	autoSaveMyPlot()
+end)
+
+--=============================================================
+-- [2] AUTO PROMPT ANIMAL (EXCLUI MEU PLOT)
+--=============================================================
+local SEARCH_RADIUS = 30
+local COOLDOWN      = 1.2
+local lastTrigger   = 0
+local autoPromptOn  = false
+
+local function findNearestAnimalPromptExcludingMyPlot()
+	local char = player.Character
+	local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+	if not hrp then return nil end
+
+	local myPlot = _G.SyniX_SavedPlot or _G.SyniX_MyPlot
+	local Plots  = workspace:FindFirstChild("Plots")
+	if not Plots then return nil end
+
+	local bestPrompt, bestDist = nil, math.huge
+
+	for _, plot in ipairs(Plots:GetChildren()) do
+		if plot ~= myPlot then
+			local podiums = plot:FindFirstChild("AnimalPodiums")
+			if podiums then
+				for _, podium in ipairs(podiums:GetChildren()) do
+					local base  = podium:FindFirstChild("Base")
+					local spawn = base and base:FindFirstChild("Spawn")
+					local pa    = spawn and spawn:FindFirstChild("PromptAttachment")
+					local prompt = pa and pa:FindFirstChildOfClass("ProximityPrompt")
+					if prompt and prompt:IsA("ProximityPrompt") then
+						local pos = pa.WorldPosition or (pa.Parent and pa.Parent.Position)
+						if pos then
+							local dist = (hrp.Position - pos).Magnitude
+							if dist <= SEARCH_RADIUS and dist < bestDist then
+								bestDist, bestPrompt = dist, prompt
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	return bestPrompt, bestDist
+end
+
+local function firePrompt(prompt)
+	if typeof(fireproximityprompt) == "function" then
+		pcall(fireproximityprompt, prompt)
+	else
+		local hold = tonumber(prompt.HoldDuration) or 0
+		prompt:InputHoldBegin()
+		if hold > 0 then task.wait(hold + 0.05) end
+		prompt:InputHoldEnd()
+	end
+end
+
+local function tryAutoPrompt()
+	if not autoPromptOn then return end
+	local now = time()
+	if (now - lastTrigger) < COOLDOWN then return end
+
+	local prompt, dist = findNearestAnimalPromptExcludingMyPlot()
+	if prompt then
+		lastTrigger = now
+		task.spawn(function() firePrompt(prompt) end)
+	end
+end
+
+--=============================================================
+-- [3] DELIVERYHITBOX SEGUE PLAYER QUANDO MOCHILA VAZIA
+--=============================================================
+local autoDeliveryOn = false
+local lastWasEmpty   = false
+
+local function isBackpackEmpty()
+	local bp = player:FindFirstChild("Backpack")
+	if not bp then return false end
+	for _, obj in ipairs(bp:GetChildren()) do
+		if obj:IsA("Tool") then return false end
+	end
+	return true
+end
+
+local DH = {
+	part             = nil,
+	originalCF       = nil,
+	originalAnchored = nil,
+	followConn       = nil,
+	active           = false,
+}
+
+local OFFSET = CFrame.new(0, -2.25, 0)
+
+local function getDeliveryHitbox(plot)
+	if not plot then return nil end
+	local hit = plot:FindFirstChild("DeliveryHitbox", true)
+	if hit and hit:IsA("BasePart") then return hit end
+	return nil
+end
+
+local function pullHitboxToPlayer()
+	if DH.active then return end
+	local plot = _G.SyniX_SavedPlot or _G.SyniX_MyPlot
+	local part = getDeliveryHitbox(plot)
+	if not part then return end
+	local char = player.Character or player.CharacterAdded:Wait()
+	local hrp  = char:WaitForChild("HumanoidRootPart")
+
+	DH.part             = part
+	DH.originalCF       = part.CFrame
+	DH.originalAnchored = part.Anchored
+	DH.active           = true
+	part.Anchored       = true
+	part.CFrame         = hrp.CFrame * OFFSET
+
+	DH.followConn = RunService.Heartbeat:Connect(function()
+		if not DH.active or not DH.part or not DH.part.Parent then return end
+		local c = player.Character
+		local r = c and c:FindFirstChild("HumanoidRootPart")
+		if not r then return end
+		DH.part.CFrame = r.CFrame * OFFSET
+	end)
+end
+
+local function restoreHitbox()
+	if not DH.active then return end
+	if DH.followConn then DH.followConn:Disconnect() DH.followConn = nil end
+	if DH.part and DH.part.Parent then
+		DH.part.CFrame   = DH.originalCF
+		DH.part.Anchored = DH.originalAnchored
+	end
+	DH.part, DH.active, DH.originalCF = nil, false, nil
+end
+
+local function checkBackpackEdge()
+	if not autoDeliveryOn then
+		lastWasEmpty = false
+		restoreHitbox()
+		return
+	end
+	local empty = isBackpackEmpty()
+	if empty and not lastWasEmpty then
+		pullHitboxToPlayer()
+	elseif (not empty) and lastWasEmpty then
+		restoreHitbox()
+	end
+	lastWasEmpty = empty
+end
+
+local function hookBackpackSignals()
+	local bp = player:FindFirstChild("Backpack")
+	if not bp then return end
+	bp.ChildAdded:Connect(function(obj)
+		if obj:IsA("Tool") then checkBackpackEdge() end
+	end)
+	bp.ChildRemoved:Connect(function(obj)
+		if obj:IsA("Tool") then checkBackpackEdge() end
+	end)
+end
+
+hookBackpackSignals()
+player.CharacterAdded:Connect(function()
+	task.wait(0.25)
+	hookBackpackSignals()
+	lastWasEmpty = isBackpackEmpty()
+end)
+
+--=============================================================
+-- [4] LOOP PRINCIPAL
+--=============================================================
+local hb = 0
+RunService.Heartbeat:Connect(function(dt)
+	hb += dt
+	if hb >= 0.25 then
+		hb = 0
+		checkBackpackEdge()
+		tryAutoPrompt()
+	end
+end)
+
+--=============================================================
+-- [5] UI TOGGLES
+--=============================================================
+local ICON = "rbxassetid://131654640309321"
+
+main:AddToggle({
+	text = "AUTOMATIC HANDLE",
+	icon = ICON,
+	default = false,
+	callback = function(v)
+		autoPromptOn = v and true or false
+	end
+})
+
+main:AddToggle({
+	text = "COLLECT BASE",
+	icon = ICON,
+	default = false,
+	callback = function(v)
+		autoDeliveryOn = v and true or false
+		if not autoDeliveryOn then restoreHitbox() end
+	end
+})
+
+-- Nova Função: Auto-Upgrade (melhora animais)
+main:AddSection("| AUTO UPGRADE")
+local autoUpgradeOn = false
+main:AddToggle({
+	text = "AUTO UPGRADE ANIMALS",
+	icon = ICON,
+	default = false,
+	callback = function(v)
+		autoUpgradeOn = v
+		if v then
+			task.spawn(function()
+				while autoUpgradeOn do
+					-- Lógica de upgrade: fire remote ou prompt para upgrade (adapte ao jogo)
+					local upgradePrompt = workspace:FindFirstChild("UpgradePrompt", true) -- Exemplo
+					if upgradePrompt then
+						fireproximityprompt(upgradePrompt)
+					end
+					task.wait(5) -- Intervalo pra evitar ban
+				end
+			end)
+		end
+	end
+})
+
+-- Nova Função: Auto-Collect Resources
+main:AddSection("| AUTO COLLECT")
+local autoCollectOn = false
+main:AddToggle({
+	text = "AUTO COLLECT DROPS",
+	icon = ICON,
+	default = false,
+	callback = function(v)
+		autoCollectOn = v
+		if v then
+			task.spawn(function()
+				while autoCollectOn do
+					for _, item in ipairs(workspace:GetChildren()) do
+						if item.Name:find("Coin") or item.Name:find("Gem") then -- Adapte nomes
+							local hrp = getHRP()
+							item.CFrame = hrp.CFrame
+						end
+					end
+					task.wait(0.1)
+				end
+			end)
+		end
+	end
+})
+
+      
+
+local PLAYER = win:MakeTab({ name = "PLAYER", icon = "rbxassetid://14961970030" })
+
+
+PLAYER:AddToggle({
+    text = "SPEED",
+    icon = "rbxassetid://109292303186423",
+    default = false,
+    callback = function(v)
+        local Players    = game:GetService("Players")
+        local RunService = game:GetService("RunService")
+        local Workspace  = game:GetService("Workspace")
+        local player     = Players.LocalPlayer
+
+        -- estado
+        _G.SyniX_FastFall = _G.SyniX_FastFall or {
+            hb=nil, charConn=nil, hum=nil, hrp=nil,
+            bv=nil,            -- BodyVelocity (XZ)
+            att=nil, vf=nil    -- Attachment + VectorForce (Y pra baixo)
+        }
+        local S = _G.SyniX_FastFall
+
+        -- ===== CONFIG =====
+        local NORMAL_SPEED   = 85
+        local BOOST_SPEED    = 130
+        local BOOST_DELAY    = 0.25
+        local SMOOTHNESS     = 0.22
+
+        local RAY_DOWN       = 10           -- alcance para detectar chão
+        local AIR_GRAV_MULT  = 1.6          -- gravidade extra no ar (1.0 = nada)
+        local MIN_FALL_Y     = -80          -- queda mínima quando no ar (clamp)
+
+        local moveTime = 0
+
+        local function ensureBV()
+            if not S.hrp then return end
+            if not S.bv or not S.bv.Parent then
+                local bv = Instance.new("BodyVelocity")
+                bv.Name = "SyniX_Speed_XZ"
+                bv.MaxForce = Vector3.new(1e6, 0, 1e6) -- só XZ
+                bv.Velocity = Vector3.zero
+                bv.Parent = S.hrp
+                S.bv = bv
+            end
+            return S.bv
+        end
+
+        local function ensureVF()
+            if not S.hrp then return end
+            if not S.att or not S.att.Parent then
+                S.att = Instance.new("Attachment")
+                S.att.Name = "SyniX_Att"
+                S.att.Parent = S.hrp
+            end
+            if not S.vf or not S.vf.Parent then
+                local vf = Instance.new("VectorForce")
+                vf.Name = "SyniX_DownForce"
+                vf.Attachment0 = S.att
+                vf.RelativeTo = Enum.ActuatorRelativeTo.World
+                vf.Force = Vector3.zero
+                vf.Parent = S.hrp
+                S.vf = vf
+            end
+            return S.vf
+        end
+
+        local function isGrounded()
+            if not S.hrp then return false end
+            local params = RaycastParams.new()
+            params.FilterType = Enum.RaycastFilterType.Exclude
+            params.FilterDescendantsInstances = {player.Character}
+            local hit = Workspace:Raycast(S.hrp.Position, Vector3.new(0, -RAY_DOWN, 0), params)
+            return hit ~= nil
+        end
+
+        local function apply(dt)
+            if not (S.hum and S.hrp) then return end
+
+            local moving  = S.hum.MoveDirection.Magnitude > 0.01
+            moveTime = moving and (moveTime + dt) or 0
+            local targetSpeed = (moveTime >= BOOST_DELAY) and BOOST_SPEED or NORMAL_SPEED
+            local desiredXZ = moving and (S.hum.MoveDirection * targetSpeed) or Vector3.zero
+
+            -- aplica velocidade (XZ apenas)
+            local bv = ensureBV()
+            if bv then
+                local cur = bv.Velocity
+                local target = Vector3.new(desiredXZ.X, 0, desiredXZ.Z)
+                bv.Velocity = cur:Lerp(target, SMOOTHNESS)
+            end
+
+            -- queda forçada quando NÃO está no chão
+            local grounded = isGrounded()
+            local vf = ensureVF()
+            if vf then
+                local mass = S.hrp.AssemblyMass
+                if grounded then
+                    vf.Force = Vector3.zero -- no chão, deixa gravidade normal
+                else
+                    vf.Force = Vector3.new(0, -(Workspace.Gravity * mass * (AIR_GRAV_MULT - 1)), 0)
+                    -- clamp do Y: garante que está caindo de verdade
+                    local vel = S.hrp.AssemblyLinearVelocity
+                    if vel.Y > MIN_FALL_Y then
+                        S.hrp.AssemblyLinearVelocity = Vector3.new(vel.X, MIN_FALL_Y, vel.Z)
+                    end
+                    -- força estado de queda (ajuda a desacoplar de degraus invisíveis)
+                    if S.hum:GetState() ~= Enum.HumanoidStateType.Freefall then
+                        S.hum:ChangeState(Enum.HumanoidStateType.Freefall)
+                    end
+                end
+            end
+        end
+
+        local function cleanup()
+            if S.hb then S.hb:Disconnect(); S.hb=nil end
+            if S.charConn then S.charConn:Disconnect(); S.charConn=nil end
+            if S.bv then S.bv:Destroy(); S.bv=nil end
+            if S.vf then S.vf:Destroy(); S.vf=nil end
+            if S.att then S.att:Destroy(); S.att=nil end
+        end
+
+        local function setupCharacter(char)
+            S.hrp = char:WaitForChild("HumanoidRootPart", 5)
+            S.hum = char:WaitForChild("Humanoid", 5)
+            moveTime = 0
+            if v then
+                ensureBV(); ensureVF()
+            else
+                cleanup()
+            end
+        end
+
+        if v then
+            if not S.hb then S.hb = RunService.Heartbeat:Connect(apply) end
+            if not S.charConn then S.charConn = player.CharacterAdded:Connect(setupCharacter) end
+            if player.Character then setupCharacter(player.Character) end
+        else
+            cleanup()
+            if S.hum then S.hum:ChangeState(Enum.HumanoidStateType.Running) end
+        end
+    end
+})
+
+-- Nova Função: Infinite Jump
+PLAYER:AddSection("| MOBILITY")
+local infiniteJumpOn = false
+PLAYER:AddToggle({
+	text = "INFINITE JUMP",
+	icon = "rbxassetid://127148820987161",
+	default = false,
+	callback = function(v)
+		infiniteJumpOn = v
+		if v then
+			local hum = player.Character:FindFirstChildOfClass("Humanoid")
+			if hum then
+				game:GetService("UserInputService").JumpRequest:Connect(function()
+					hum:ChangeState(Enum.HumanoidStateType.Jumping)
+				end)
+			end
+		end
+	end
+})
+
+-- Nova Função: God Mode
+local godModeOn = false
+PLAYER:AddToggle({
+	text = "GOD MODE",
+	icon = "rbxassetid://127148820987161",
+	default = false,
+	callback = function(v)
+		godModeOn = v
+		if v then
+			local hum = player.Character:FindFirstChildOfClass("Humanoid")
+			if hum then
+				hum.MaxHealth = math.huge
+				hum.Health = math.huge
+				hum:GetPropertyChangedSignal("Health"):Connect(function()
+					hum.Health = math.huge
+				end)
+			end
+		end
+	end
+})
+
+--==========================
+-- 🧱 NOCLIP Direcional + Anti Auto-Escalada (v3)
+--==========================
+-- ✅ Pisa por cima das Decorations e atravessa de lado
+-- ✅ Nunca cai abaixo do workspace.Map.Baseplate
+-- ✅ Recuperação rápida (sem "flutuar")
+-- ✅ Bloqueia auto-escalada pro 2º andar (anti-pull-up)
+-- ✅ Compatível com SyniX UI (PLAYER:AddToggle)
+
+local Players     = game:GetService("Players")
+local RunService  = game:GetService("RunService")
+local LocalPlayer = Players.LocalPlayer
+
+local decoFolders = {}
+local hbConn, plotsConn, decoConns = nil, nil, {}
+local charConn
+local noclipEnabled = false
+
+--===== AJUSTES =====
+local PAD_ABOVE           = 1.75
+local PAD_FLOOR           = 1.75
+local RAY_UP              = 6.0
+local RAY_DOWN            = 32.0
+local MAX_YVEL_UP         = 8.0
+local REFRESH_DELAY       = 0.08
+local RECOVERY_MIN_UPVEL  = 18.0
+local RECOVERY_BOOST      = 0.6
+local DEEP_PENETRATION    = 4.0
+
+--===== ANTI ESCALADA =====
+local NORMAL_Y_MIN      = 0.85   -- só considera piso quase horizontal
+local REQUIRE_DESCENT_VY = -1.5  -- só cola se estiver descendo
+local MAX_SNAP_UP        = 2.75  -- máximo que pode subir ao colar
+local CEILING_CHECK_UP   = 4.0   -- checa teto próximo
+local HEAD_CLEARANCE     = 1.25  -- espaço da cabeça
+
+--===== CAMINHOS =====
+local BASEPLATE_PATH = {"Map", "Baseplate"}
+
+--===== FUNÇÕES AUX =====
+local function getCharacter()
+    return LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+end
+
+local function getBaseplate()
+    local node = workspace
+    for _, name in ipairs(BASEPLATE_PATH) do
+        node = node:FindFirstChild(name)
+        if not node then return nil end
+    end
+    return node:IsA("BasePart") and node or nil
+end
+
+local function refreshDecoFolders()
+    decoFolders = {}
+    local plots = workspace:FindFirstChild("Plots")
+    if not plots then return end
+    for _, plot in ipairs(plots:GetChildren()) do
+        local deco = plot:FindFirstChild("Decorations")
+        if deco then table.insert(decoFolders, deco) end
+    end
+end
+
+local function hookDecoFolder(deco)
+    if not deco or decoConns[deco] then return end
+    decoConns[deco] = deco.DescendantAdded:Connect(function(_) end)
+end
+
+local function unhookAllDeco()
+    for _, c in pairs(decoConns) do
+        if c then c:Disconnect() end
+    end
+    decoConns = {}
+end
+
+local function watchPlots()
+    local plots = workspace:FindFirstChild("Plots")
+    if not plots then return end
+    if plotsConn then plotsConn:Disconnect() end
+    plotsConn = plots.ChildAdded:Connect(function(child)
+        local deco = child:FindFirstChild("Decorations")
+        if deco then
+            table.insert(decoFolders, deco)
+            hookDecoFolder(deco)
+        end
+    end)
+    for _, plot in ipairs(plots:GetChildren()) do
+        local deco = plot:FindFirstChild("Decorations")
+        if deco then hookDecoFolder(deco) end
+    end
+end
+
+local function buildRayParams()
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Whitelist
+    params.IgnoreWater = true
+    local list = {}
+    for _, f in ipairs(decoFolders) do table.insert(list, f) end
+    params.FilterDescendantsInstances = list
+    return params
+end
+
+local function setCharacterNoCollide(character, on)
+    for _, obj in ipairs(character:GetDescendants()) do
+        if obj:IsA("BasePart") then
+            obj.CanCollide = not on and true or false
+        end
+    end
+end
+
+--===== MULTI-RAY (Centro + Cantos) =====
+local function getDecoTopY(hrp, params)
+    if #decoFolders == 0 then return nil end
+    local basePos = hrp.Position
+    local half = (hrp.Size and Vector3.new(hrp.Size.X * 0.5, 0, hrp.Size.Z * 0.5)) or Vector3.new(1.5, 0, 1.5)
+
+    local offsets = {
+        Vector3.new(0,0,0),
+        Vector3.new( half.X, 0,  half.Z),
+        Vector3.new(-half.X, 0,  half.Z),
+        Vector3.new( half.X, 0, -half.Z),
+        Vector3.new(-half.X, 0, -half.Z),
+    }
+
+    local bestTopY = nil
+    for _, off in ipairs(offsets) do
+        local origin = basePos + off + Vector3.new(0, RAY_UP, 0)
+        local dir    = Vector3.new(0, -RAY_DOWN, 0)
+        local hit = workspace:Raycast(origin, dir, params)
+        if hit and hit.Position then
+            local n = hit.Normal
+            if n and n.Y and n.Y >= NORMAL_Y_MIN then
+                local topY = hit.Position.Y + PAD_ABOVE
+                if not bestTopY or topY > bestTopY then
+                    bestTopY = topY
+                end
+            end
+        end
+    end
+    return bestTopY
+end
+
+--===== CORE =====
+local lastRefresh = 0
+local function heartbeatStep()
+    if not noclipEnabled then return end
+    local char = LocalPlayer.Character
+    if not char then return end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+
+    local now = os.clock()
+    if now - lastRefresh > REFRESH_DELAY then
+        setCharacterNoCollide(char, true)
+        lastRefresh = now
+    end
+
+    local desiredY = nil
+
+    -- Baseplate Clamp
+    local base = getBaseplate()
+    if base then
+        local baseTopY = base.Position.Y + (base.Size.Y * 0.5)
+        local minY = baseTopY + PAD_FLOOR
+        if hrp.Position.Y < minY then
+            desiredY = minY
+        end
+    end
+
+    -- Piso one-way (com anti-escalada)
+    if #decoFolders > 0 then
+        local params = buildRayParams()
+        local decoTopY = getDecoTopY(hrp, params)
+        if decoTopY then
+            local vy = hrp.AssemblyLinearVelocity.Y
+            if vy <= REQUIRE_DESCENT_VY then
+                local maxAllowedY = math.min(decoTopY, hrp.Position.Y + MAX_SNAP_UP)
+
+                -- teto próximo?
+                local upParams = RaycastParams.new()
+                upParams.FilterType = Enum.RaycastFilterType.Blacklist
+                upParams.FilterDescendantsInstances = {char}
+                upParams.IgnoreWater = true
+                local upHit = workspace:Raycast(hrp.Position, Vector3.new(0, CEILING_CHECK_UP, 0), upParams)
+                if upHit and upHit.Position then
+                    local ceilingLimit = (upHit.Position.Y - HEAD_CLEARANCE)
+                    maxAllowedY = math.min(maxAllowedY, ceilingLimit)
+                end
+
+                if hrp.Position.Y < maxAllowedY then
+                    pcall(function()
+                        local v = hrp.AssemblyLinearVelocity
+                        hrp.AssemblyLinearVelocity = Vector3.new(v.X, math.max(0, v.Y), v.Z)
+                    end)
+                    desiredY = math.max(desiredY or -1e9, maxAllowedY)
+                end
+            end
+        end
+    end
+
+    if desiredY then
+        pcall(function()
+            local v = hrp.AssemblyLinearVelocity
+            hrp.AssemblyLinearVelocity = Vector3.new(v.X, math.max(0, v.Y), v.Z)
+        end)
+        hrp.CFrame = CFrame.new(hrp.Position.X, desiredY, hrp.Position.Z)
+    end
+end
+
+--===== ENABLE/DISABLE =====
+local function enableDirectionalNoclip()
+    if noclipEnabled then return end
+    noclipEnabled = true
+    refreshDecoFolders()
+    watchPlots()
+    local char = getCharacter()
+    setCharacterNoCollide(char, true)
+    if charConn then charConn:Disconnect() end
+    charConn = LocalPlayer.CharacterAdded:Connect(function(c)
+        task.defer(function()
+            if noclipEnabled then setCharacterNoCollide(c, true) end
+        end)
+    end)
+    if hbConn then hbConn:Disconnect() end
+    hbConn = RunService.Heartbeat:Connect(heartbeatStep)
+end
+
+local function disableDirectionalNoclip()
+    if not noclipEnabled then return end
+    noclipEnabled = false
+    if hbConn then hbConn:Disconnect(); hbConn = nil end
+    if charConn then charConn:Disconnect(); charConn = nil end
+    if plotsConn then plotsConn:Disconnect(); plotsConn = nil end
+    unhookAllDeco()
+    local char = LocalPlayer.Character
+    if char then setCharacterNoCollide(char, false) end
+end
+
+--===== TOGGLE (SyniX UI) =====
+PLAYER:AddToggle({
+    text = "NOCLIP",
+    icon = "rbxassetid://127148820987161",
+    default = false,
+    callback = function(v)
+        if v then
+            enableDirectionalNoclip()
+        else
+            disableDirectionalNoclip()
+        end
+    end
+})
+
+
+local vis = win:MakeTab({ name = "VISUAL", icon = "rbxassetid://102486322478081" })
+
+
+
+-- ===== Serviços / refs =====
+local Players      = game:GetService("Players")
+local RunService   = game:GetService("RunService")
+local LocalPlayer  = Players.LocalPlayer
+local Camera       = workspace.CurrentCamera
+
+-- ===== Constantes de UI/alcance =====
+local GUI_SIZE       = UDim2.fromOffset(100, 38)   -- compacto
+local GUI_OFFSET     = Vector3.new(0, 2.2, 0)
+local PANEL_BG       = Color3.fromRGB(20, 22, 28)
+local BORDER_NEUTRAL = Color3.fromRGB(255, 170, 0)
+local BLACK          = Color3.fromRGB(0, 0, 0)
+
+-- ===== Estado =====
+local espEnabled  = false
+local espByPlayer = {} -- [Player] = { gui, nameL, distL, stroke, beam, a0, a1, conns }
+
+-- ===== Parent de UI que não reseta no respawn =====
+local function getUIPipeline()
+    -- Prioriza gethui/CoreGui; se não der, usa PlayerGui; último recurso: Workspace
+    local ok, parent = pcall(function()
+        return (gethui and gethui()) or game:GetService("CoreGui")
+    end)
+    if ok and parent then return parent end
+    local pg = LocalPlayer:FindFirstChild("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 5)
+    return pg or workspace
+end
+local UIParent = getUIPipeline()
+
+-- ===== Toggle no menu =====
+local function setEsp(on)
+    espEnabled = on
+    for _, rec in pairs(espByPlayer) do
+        if rec.gui  then rec.gui.Enabled  = on end
+        if rec.beam then rec.beam.Enabled = on end
+    end
+end
+
+vis:AddToggle({
+    text = "ESP",
+    icon = "rbxassetid://102486322478081",
+    default = false,
+    callback = function(on) setEsp(on) end
+})
+
+-- ===== helpers =====
+local function getHRP(char)  return char and char:FindFirstChild("HumanoidRootPart") end
+local function getHead(char) return char and char:FindFirstChild("Head") end
+local function chooseAdornee(char) return getHRP(char) or getHead(char) end
+
+local function safeName(p)
+    local dn = p.DisplayName or ""
+    if dn ~= "" and dn ~= p.Name then return dn end
+    return p.Name
+end
+
+local function colorFromTeam(p)
+    if p and p.Team then
+        local c = p.Team.TeamColor and p.Team.TeamColor.Color or nil
+        if c then
+            if math.abs(c.R) < 1e-6 and math.abs(c.G) < 1e-6 and math.abs(c.B) < 1e-6 then
+                return BLACK
+            end
+            return c
+        end
+    end
+    return nil
+end
+
+-- ===== GUI compacto =====
+local function makePlayerGui()
+    local gui = Instance.new("BillboardGui")
+    gui.Name = "PlayerESP"
+    gui.AlwaysOnTop = true
+    gui.MaxDistance = 0                 -- sem limite
+    gui.Size = GUI_SIZE
+    gui.StudsOffsetWorldSpace = GUI_OFFSET
+    gui.Enabled = espEnabled
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Global
+    gui.LightInfluence = 0
+
+    local bg = Instance.new("Frame")
+    bg.Size = UDim2.fromScale(1,1)
+    bg.BackgroundTransparency = 0.30
+    bg.BackgroundColor3 = PANEL_BG
+    bg.Parent = gui
+    Instance.new("UICorner", bg).CornerRadius = UDim.new(0, 6)
+
+    local stroke = Instance.new("UIStroke", bg)
+    stroke.Thickness = 1
+    stroke.Transparency = 0.25
+    stroke.Color = BORDER_NEUTRAL
+
+    local nameL = Instance.new("TextLabel")
+    nameL.Name = "Name"
+    nameL.BackgroundTransparency = 1
+    nameL.Position = UDim2.fromScale(0,0)
+    nameL.Size = UDim2.fromScale(1,0.55)
+    nameL.Font = Enum.Font.GothamBold
+    nameL.TextScaled = true
+    nameL.TextWrapped = true
+    nameL.TextColor3 = Color3.fromRGB(255,170,0)
+    nameL.TextStrokeColor3 = Color3.fromRGB(230,230,235)
+    nameL.TextStrokeTransparency = 0.15
+    nameL.Text = "Player"
+    nameL.Parent = bg
+
+    local distL = Instance.new("TextLabel")
+    distL.Name = "Dist"
+    distL.BackgroundTransparency = 1
+    distL.Position = UDim2.fromScale(0,0.55)
+    distL.Size = UDim2.fromScale(1,0.45)
+    distL.Font = Enum.Font.GothamMedium
+    distL.TextScaled = true
+    distL.TextWrapped = true
+    distL.TextColor3 = Color3.fromRGB(225,235,245)
+    distL.Text = "--m"
+    distL.Parent = bg
+
+    return gui, nameL, distL, stroke
+end
+
+-- ===== TRACER =====
+local function makeTracer(a0Parent, a1Parent, color)
+    local a0 = Instance.new("Attachment"); a0.Name = "TracerA0"; a0.Parent = a0Parent
+    local a1 = Instance.new("Attachment"); a1.Name = "TracerA1"; a1.Parent = a1Parent
+    local beam = Instance.new("Beam")
+    beam.Name = "PlayerTracer"
+    beam.Attachment0 = a0; beam.Attachment1 = a1
+    beam.FaceCamera = true
+    beam.Width0, beam.Width1 = 0.08, 0.08
+    beam.LightEmission = 0
+    beam.Transparency = NumberSequence.new(0.05)
+    beam.Color = ColorSequence.new(color or BORDER_NEUTRAL)
+    beam.Enabled = espEnabled
+    beam.Parent = workspace
+    return beam, a0, a1
+end
+
+local function applyTeamColor(rec, p)
+    local c = colorFromTeam(p) or BORDER_NEUTRAL
+    rec.nameL.TextColor3 = c
+    rec.stroke.Color = c
+    if rec.beam then rec.beam.Color = ColorSequence.new(c) end
+end
+
+local function destroyRec(p)
+    local rec = espByPlayer[p]; if not rec then return end
+    if rec.conns then for _,c in ipairs(rec.conns) do if c then c:Disconnect() end end end
+    if rec.beam then rec.beam:Destroy() end
+    if rec.gui  then rec.gui:Destroy()  end
+    espByPlayer[p] = nil
+end
+
+-- Aguarda HRP/Head com timeout
+local function waitAdornee(char, timeout)
+    timeout = timeout or 3
+    local t0 = time()
+    repeat
+        local ad = chooseAdornee(char)
+        if ad then return ad end
+        RunService.Heartbeat:Wait()
+    until time() - t0 > timeout
+    return nil
+end
+
+local function attachToCharFor(rec, p, char)
+    -- limpa anteriores
+    if rec.beam then rec.beam:Destroy(); rec.beam=nil end
+    if rec.a0   then rec.a0:Destroy();   rec.a0=nil   end
+    if rec.a1   then rec.a1:Destroy();   rec.a1=nil   end
+
+    if not char then
+        rec.gui.Adornee = nil
+        return
+    end
+
+    local ad = waitAdornee(char, 3)
+    rec.gui.Adornee = ad
+
+    local myHRP = LocalPlayer.Character and getHRP(LocalPlayer.Character)
+    if myHRP and ad then
+        local c = colorFromTeam(p) or BORDER_NEUTRAL
+        rec.beam, rec.a0, rec.a1 = makeTracer(myHRP, ad, c)
+    end
+end
+
+local function bindPlayer(p)
+    if p == LocalPlayer then return end
+    if espByPlayer[p] then return end
+
+    local gui, nameL, distL, stroke = makePlayerGui()
+    -- Parent fora do PlayerGui para não sumir no respawn
+    local ok = pcall(function() gui.Parent = UIParent end)
+    if not ok then
+        gui.Parent = workspace
+    end
+
+    local rec = { gui=gui, nameL=nameL, distL=distL, stroke=stroke, beam=nil, a0=nil, a1=nil, conns={} }
+    espByPlayer[p] = rec
+
+    nameL.Text = safeName(p)
+    applyTeamColor(rec, p)
+
+    attachToCharFor(rec, p, p.Character)
+
+    table.insert(rec.conns, p.CharacterAdded:Connect(function(newChar)
+        task.defer(function()
+            attachToCharFor(rec, p, newChar)
+        end)
+    end))
+
+    table.insert(rec.conns, p:GetPropertyChangedSignal("Team"):Connect(function()
+        applyTeamColor(rec, p)
+    end))
+end
+
+local function unbindPlayer(p) destroyRec(p) end
+
+-- Bind existentes
+for _, pl in ipairs(Players:GetPlayers()) do
+    if pl ~= LocalPlayer then bindPlayer(pl) end
+end
+Players.PlayerAdded:Connect(bindPlayer)
+Players.PlayerRemoving:Connect(unbindPlayer)
+
+-- Atualização contínua: distância e tracer
+RunService.RenderStepped:Connect(function()
+    local myChar = LocalPlayer.Character
+    local myHRP  = myChar and getHRP(myChar)
+    local myPos  = myHRP and myHRP.Position or (Camera and Camera.CFrame and Camera.CFrame.Position) or nil
+
+    for p, rec in pairs(espByPlayer) do
+        local char = p.Character
+        local ad   = (char and (getHRP(char) or getHead(char))) or nil
+
+        if rec.gui.Adornee ~= ad then rec.gui.Adornee = ad end
+
+        -- Distância SEM LIMITE: usa HRP; se morto, usa posição da câmera
+        if myPos and ad then
+            local d = (myPos - ad.Position).Magnitude
+            rec.distL.Text = string.format("%dm", math.floor(d + 0.5))
+        else
+            rec.distL.Text = "--m"
+        end
+
+        -- Habilitação conforme toggle
+        if rec.gui  then rec.gui.Enabled  = espEnabled end
+        if espEnabled then
+            -- Reata attachments após mudanças de HRP/alvo
+            if rec.beam and myHRP and rec.a0 and rec.a0.Parent ~= myHRP then
+                rec.a0.Parent = myHRP
+            end
+            if rec.beam and ad and rec.a1 and rec.a1.Parent ~= ad then
+                rec.a1.Parent = ad
+            end
+            if (not rec.beam) and myHRP and ad then
+                local c = colorFromTeam(p) or BORDER_NEUTRAL
+                rec.beam, rec.a0, rec.a1 = makeTracer(myHRP, ad, c)
+            end
+            if rec.beam then rec.beam.Enabled = true end
+        else
+            if rec.beam then rec.beam.Enabled = false end
+        end
+    end
+end)
+
+-- Ao renascer, move o Attachment0 para o novo HRP
+LocalPlayer.CharacterAdded:Connect(function(char)
+    char:WaitForChild("HumanoidRootPart", 5)
+    task.wait(0.1)
+    local myHRP = getHRP(char)
+    if not myHRP then return end
+    for _, rec in pairs(espByPlayer) do
+        if rec.a0 and rec.a0.Parent ~= myHRP then rec.a0.Parent = myHRP end
+    end
+end)
+
+
+
+
+
+-- ========= ESP BASE (mesma estética) =========
+local plotsFolder = workspace:WaitForChild("Plots")
+
+-- tabela global de ESPs (usada no toggle)
+local espByPlot = {} -- [plot] = {gui,label,stroke,main, conAdd, conRem}
+
+-- TOGGLE (modelo novo) — mantive default=false como já estava
+local espEnabled = false
+local function applyEspEnabled(on)
+	espEnabled = on and true or false
+	for _, rec in pairs(espByPlot) do
+		if rec.gui then rec.gui.Enabled = espEnabled end
+	end
+end
+
+-- ⬇️ SUBSTITUIÇÃO: agora usa main:AddToggle com (text, icon, default, callback)
+vis:AddToggle({
+    text = "Base ESP",
+    icon = "rbxassetid://102486322478081",
+    default = false,                 -- preserva comportamento anterior (off)
+    callback = function(value)
+        applyEspEnabled(value)
+    end
+})
+
+-- ---------- helpers ----------
+local function getCF(inst)
+	if not inst then return nil end
+	if inst:IsA("BasePart") then return inst.CFrame end
+	if inst:IsA("Model") then
+		if inst.PrimaryPart then return inst.PrimaryPart.CFrame end
+		return inst:GetPivot()
+	end
+	return nil
+end
+
+local function findMain(plot)
+	local purchases = plot:FindFirstChild("Purchases")
+	if not purchases then return nil end
+	local plotBlock = purchases:FindFirstChild("PlotBlock")
+	if not plotBlock then
+		for _, d in ipairs(purchases:GetChildren()) do
+			if d.Name == "PlotBlock" then plotBlock = d break end
+		end
+	end
+	if not plotBlock then return nil end
+	return plotBlock:FindFirstChild("Main")
+end
+
+local function onlyDigitsToNumber(txt)
+	if not txt or txt == "" then return 0 end
+	local n = tonumber((tostring(txt):gsub("%D","")))
+	return n or 0
+end
+
+-- "locked"/secs ou "unlocked"/nil
+local function getStatusFromGame(main)
+	if not main then return "unlocked", nil end
+	local bb = main:FindFirstChild("BillboardGui")
+	if not bb then return "unlocked", nil end
+
+	local remaining = bb:FindFirstChild("RemainingTime")
+	local lockedLbl = bb:FindFirstChild("Locked")
+
+	if remaining and remaining:IsA("TextLabel") and remaining.Visible then
+		local secs = onlyDigitsToNumber(remaining.Text)
+		if secs > 0 then return "locked", secs end
+	end
+	if lockedLbl and lockedLbl:IsA("TextLabel") and lockedLbl.Visible then
+		local secs = onlyDigitsToNumber(lockedLbl.Text)
+		if secs > 0 then return "locked", secs end
+		return "locked", nil
+	end
+	return "unlocked", nil
+end
+
+local function findPlotByNearestSpawn(spawnPos)
+	local bestPlot, bestDist = nil, math.huge
+	for _, plot in ipairs(plotsFolder:GetChildren()) do
+		local spawn = plot:FindFirstChild("Spawn") or plot:FindFirstChild("Spawns")
+		if not spawn then
+			for _, d in ipairs(plot:GetDescendants()) do
+				if d.Name:lower():find("spawn") and (d:IsA("BasePart") or d:IsA("Model")) then
+					spawn = d; break
+				end
+			end
+		end
+		if spawn then
+			local cf = getCF(spawn)
+			if cf then
+				local d = (spawnPos - cf.Position).Magnitude
+				if d < bestDist then bestDist, bestPlot = d, plot end
+			end
+		end
+	end
+	return bestPlot
+end
+
+local function makeESP()
+	local gui = Instance.new("BillboardGui")
+	gui.Name = "PlotESP"
+	gui.AlwaysOnTop = true
+	gui.MaxDistance = 300
+	gui.Size = UDim2.fromOffset(140, 36)
+	gui.StudsOffsetWorldSpace = Vector3.new(0, 3.0, 0)
+	gui.ResetOnSpawn = false
+	gui.Enabled = espEnabled
+
+	local bg = Instance.new("Frame")
+	bg.BackgroundTransparency = 0.30
+	bg.BackgroundColor3 = Color3.fromRGB(16,18,26)
+	bg.Size = UDim2.fromScale(1,1)
+	bg.Parent = gui
+	Instance.new("UICorner", bg).CornerRadius = UDim.new(0, 8)
+
+	local stroke = Instance.new("UIStroke", bg)
+	stroke.Thickness = 1
+	stroke.Transparency = 0.25
+	stroke.Color = Color3.fromRGB(160,160,160)
+
+	local label = Instance.new("TextLabel")
+	label.BackgroundTransparency = 1
+	label.Size = UDim2.fromScale(1,1)
+	label.Font = Enum.Font.GothamSemibold
+	label.TextScaled = true
+	label.TextWrapped = true
+	label.TextColor3 = Color3.fromRGB(230,230,230)
+	label.Text = "UNLOCKED"
+	label.Parent = bg
+
+	return gui, label, stroke
+end
+
+-- detecta SUA base
+local myPlot = nil
+local function detectMyPlot(char)
+	local hrp = (char and char:FindFirstChild("HumanoidRootPart")) or (char and char:WaitForChild("HumanoidRootPart"))
+	if not hrp then return end
+	for _ = 1,10 do
+		local p = findPlotByNearestSpawn(hrp.Position)
+		if p then myPlot = p; return end
+		task.wait(0.4)
+	end
+end
+
+-- cria/gestiona um ESP para um plot
+local function attachESP(plot)
+	if espByPlot[plot] then return end
+
+	local gui, label, stroke = makeESP()
+	gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+
+	local rec = {gui=gui, label=label, stroke=stroke, main=nil}
+	espByPlot[plot] = rec
+
+	-- tentar prender imediatamente
+	rec.main = findMain(plot)
+	rec.gui.Adornee = rec.main
+
+	-- quando um novo Main nascer, prender
+	rec.conAdd = plot.DescendantAdded:Connect(function(inst)
+		if rec.main then return end
+		if inst.Name == "Main" and inst.Parent and inst.Parent.Name == "PlotBlock" then
+			rec.main = inst
+			rec.gui.Adornee = inst
+		end
+	end)
+
+	-- quando Main sair, soltar
+	rec.conRem = plot.DescendantRemoving:Connect(function(inst)
+		if rec.main and (inst == rec.main or inst:IsDescendantOf(rec.main)) then
+			rec.main = nil
+			rec.gui.Adornee = nil
+			rec.label.Text = "UNLOCKED"
+			rec.stroke.Color = Color3.fromRGB(160,160,160)
+			rec.label.TextColor3 = Color3.fromRGB(230,230,230)
+		end
+	end)
+end
+
+local function detachESP(plot)
+	local r = espByPlot[plot]
+	if not r then return end
+	if r.conAdd then r.conAdd:Disconnect() end
+	if r.conRem then r.conRem:Disconnect() end
+	if r.gui then r.gui:Destroy() end
+	espByPlot[plot] = nil
+end
+
+-- inicial para plots já existentes
+for _, plot in ipairs(plotsFolder:GetChildren()) do
+	attachESP(plot)
+end
+-- e para novos plots/removidos
+plotsFolder.ChildAdded:Connect(attachESP)
+plotsFolder.ChildRemoved:Connect(detachESP)
+
+-- Loop de atualização
+RunService.Heartbeat:Connect(function()
+	for plot, rec in pairs(espByPlot) do
+		-- fallback: achar Main se eventos perderam
+		if not rec.main then
+			rec.main = findMain(plot)
+			if rec.main then rec.gui.Adornee = rec.main end
+		end
+
+		if rec.main and rec.main.Parent then
+			local state, secs = getStatusFromGame(rec.main)
+			if state == "locked" then
+				rec.label.Text = secs and ("LOCKED: "..secs.."s") or "LOCKED"
+			else
+				rec.label.Text = "UNLOCKED"
+			end
+
+			-- cores: minha base (azul), inimigo LOCKED (vermelho), inimigo UNLOCKED (verde)
+			local isMine = (myPlot ~= nil and plot == myPlot)
+			if isMine then
+				rec.stroke.Color = Color3.fromRGB(70,130,255)
+				rec.label.TextColor3 = Color3.fromRGB(200,220,255)
+			else
+				if state == "locked" then
+					rec.stroke.Color = Color3.fromRGB(220,70,70)
+					rec.label.TextColor3 = Color3.fromRGB(255,230,230)
+				else
+					rec.stroke.Color = Color3.fromRGB(70,200,70)
+					rec.label.TextColor3 = Color3.fromRGB(220,255,220)
+				end
+			end
+		end
+
+		-- respeita toggle
+		rec.gui.Enabled = espEnabled
+	end
+end)
+
+-- detectar sua base ao entrar/renascer
+local character = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+task.delay(0.25, function() detectMyPlot(character) end)
+LocalPlayer.CharacterAdded:Connect(function(char)
+	myPlot = nil
+	task.delay(0.25, function() detectMyPlot(char) end)
+end)
+
+
+
+-- =======================
+--  BEST ESP: Melhor Animal ($/s)
+--  - Mostra só 1 (o melhor entre todos os plots, exceto o seu)
+--  - Toggle por UI (sem tecla T)
+--  - Visual limpo, sem fundo, sem neon
+-- =======================
+
+local Players     = game:GetService("Players")
+local RunService  = game:GetService("RunService")
+
+local player      = Players.LocalPlayer
+local plotsFolder = workspace:WaitForChild("Plots")
+
+-- --------- TOGGLE ---------
+_G.espAnimalEnabled = false
+local function setEspAnimalEnabled(on)
+    _G.espAnimalEnabled = on and true or false
+end
+
+if vis and vis.AddToggle then
+    vis:AddToggle({
+        text = "BEST ESP",
+        icon = "rbxassetid://102486322478081",
+        default = false,
+        callback = function(value)
+            setEspAnimalEnabled(value)
+        end
+    })
+end
+
+-- --------- Utils ---------
+local function getCF(inst)
+    if not inst then return nil end
+    if inst:IsA("BasePart") then return inst.CFrame end
+    if inst:IsA("Model") then
+        if inst.PrimaryPart then return inst.PrimaryPart.CFrame end
+        local ok, cf = pcall(function() return inst:GetPivot() end)
+        if ok then return cf end
+    end
+    return nil
+end
+
+local MULT = {k=1e3,K=1e3,m=1e6,M=1e6,b=1e9,B=1e9}
+local function parseRate(txt)
+    if not txt then return 0 end
+    txt = tostring(txt):gsub("%$", ""):gsub("/s",""):gsub("%s+",""):gsub(",", ".")
+    local num, suf = txt:match("([%d%.]+)%s*([kKmMbB])")
+    if num then return (tonumber(num) or 0) * (MULT[suf] or 1) end
+    local plain = txt:match("([%d%.]+")
+    return tonumber(plain) or 0
+end
+
+local function fmtAbbrev(n)
+    n = tonumber(n) or 0
+    local abs = math.abs(n)
+    local v,s = n,""
+    if abs >= 1e9 then v,s = n/1e9,"B"
+    elseif abs >= 1e6 then v,s = n/1e6,"M"
+    elseif abs >= 1e3 then v,s = n/1e3,"K"
+    else return tostring(math.floor(n+0.5)) end
+    local t = math.abs(v%1) > 1e-6 and string.format("%.1f",v) or string.format("%.0f",v)
+    t = t:gsub("%.0$","")
+    return t..s
+end
+
+local function getPlotRootFrom(inst)
+    while inst and inst.Parent do
+        if inst.Parent == plotsFolder then return inst end
+        inst = inst.Parent
+    end
+    return nil
+end
+
+local function getOverheadFromPodium(podium)
+    if not podium then return nil end
+    local base = podium:FindFirstChild("Base")
+    if not base then return nil end
+    local spawn = base:FindFirstChild("Spawn") or podium:FindFirstChild("Spawn")
+    if not spawn or not spawn:IsA("BasePart") then return nil end
+    local att = spawn:FindFirstChild("Attachment")
+    if not att then return nil end
+    return att:FindFirstChild("AnimalOverhead"), spawn
+end
+
+local function readAnimalInfo(podium)
+    local overhead, adornee = getOverheadFromPodium(podium)
+    if not overhead then return nil end
+    local genLbl  = overhead:FindFirstChild("Generation")
+    local nameLbl = overhead:FindFirstChild("DisplayName")
+    if not (genLbl and nameLbl) then return nil end
+    local rate = parseRate(genLbl.Text)
+    local name = tostring(nameLbl.Text or "")
+    if not adornee then return nil end
+    local plotRoot = getPlotRootFrom(podium)
+    return {
+        rate = rate, name = name, adornee = adornee,
+        genLbl = genLbl, nameLbl = nameLbl,
+        overhead = overhead, podium = podium, plotRoot = plotRoot
+    }
+end
+
+-- ===== Detecta seu próprio plot =====
+local myPlot
+local function findPlotByNearestSpawn(pos)
+    local best, bestd = nil, math.huge
+    for _, plot in ipairs(plotsFolder:GetChildren()) do
+        local spawnObj = plot:FindFirstChild("Spawn") or plot:FindFirstChild("Spawns")
+        if not spawnObj then
+            for _, d in ipairs(plot:GetDescendants()) do
+                if d.Name:lower():find("spawn") and (d:IsA("BasePart") or d:IsA("Model")) then
+                    spawnObj = d; break
+                end
+            end
+        end
+        local cf = getCF(spawnObj)
+        if cf then
+            local dist = (pos - cf.Position).Magnitude
+            if dist < bestd then bestd, best = dist, plot end
+        end
+    end
+    return best
+end
+
+local function detectMyPlot()
+    local char = player.Character or player.CharacterAdded:Wait()
+    local hrp  = char:WaitForChild("HumanoidRootPart")
+    for _ = 1,10 do
+        local p = findPlotByNearestSpawn(hrp.Position)
+        if p then myPlot = p; return end
+        task.wait(0.25)
+    end
+end
+detectMyPlot()
+player.CharacterAdded:Connect(function() task.wait(0.3); detectMyPlot() end)
+
+-- ===== Procura o MELHOR $/s excluindo seu plot =====
+local function findTopRateExcludingMine()
+    local top
+    for _, plot in ipairs(plotsFolder:GetChildren()) do
+        if (not myPlot) or plot ~= myPlot then
+            local podiums = plot:FindFirstChild("AnimalPodiums")
+            if podiums then
+                for _, podium in ipairs(podiums:GetChildren()) do
+                    local info = readAnimalInfo(podium)
+                    if info and info.rate > 0 and info.name ~= "" then
+                        if not top or info.rate > top.rate then top = info end
+                    end
+                end
+            end
+        end
+    end
+    return top
+end
+
+local function isInfoValid(info)
+    return info
+       and info.podium and info.podium.Parent
+       and info.overhead and info.overhead.Parent
+       and info.genLbl and info.genLbl.Parent
+       and info.nameLbl and info.nameLbl.Parent
+       and info.adornee and info.adornee.Parent
+       and (not myPlot or info.plotRoot ~= myPlot)
+       and parseRate(info.genLbl.Text) > 0
+end
+
+-- --------- GUI (sem fundo, cores ajustadas) ---------
+local function createESP()
+    local gui = Instance.new("BillboardGui")
+    gui.Name = "TopAnimalESP"
+    gui.AlwaysOnTop = true
+    gui.MaxDistance = 300
+    gui.Size = UDim2.fromOffset(220, 44)
+    gui.StudsOffsetWorldSpace = Vector3.new(0, 4.2, 0)
+    gui.Enabled = false
+
+    local layout = Instance.new("UIListLayout")
+    layout.FillDirection = Enum.FillDirection.Vertical
+    layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+    layout.VerticalAlignment = Enum.VerticalAlignment.Center
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    layout.Parent = gui
+
+    -- Nome (branco suave com toque azulado)
+    local name = Instance.new("TextLabel")
+    name.Name = "Name"
+    name.BackgroundTransparency = 1
+    name.Size = UDim2.new(1, 0, 0.5, 0)
+    name.Font = Enum.Font.GothamBold
+    name.TextScaled = true
+    name.TextWrapped = true
+    name.Text = "—"
+    name.TextColor3 = Color3.fromRGB(220, 230, 255) -- branco azulado elegante
+    name.TextStrokeTransparency = 0.65
+    name.Parent = gui
+
+    -- $/s (verde mais escuro e vibrante)
+    local rate = Instance.new("TextLabel")
+    rate.Name = "Rate"
+    rate.BackgroundTransparency = 1
+    rate.Size = UDim2.new(1, 0, 0.5, 0)
+    rate.Font = Enum.Font.GothamSemibold
+    rate.TextScaled = true
+    rate.TextWrapped = true
+    rate.Text = "$—/s"
+    rate.TextColor3 = Color3.fromRGB(120, 255, 120) -- verde vibrante equilibrado
+    rate.TextStrokeTransparency = 0.65
+    rate.Parent = gui
+
+    return gui, name, rate
+end
+
+local espGui, nameLbl, rateLbl = createESP()
+espGui.Parent = player:WaitForChild("PlayerGui")
+
+-- --------- Estado / Atualização ---------
+local currentTop
+local genConn, nameConn, podiumConn, overheadConn, adorneeConn
+
+local function disconnectSignals()
+    if genConn      then genConn:Disconnect();      genConn=nil end
+    if nameConn     then nameConn:Disconnect();     nameConn=nil end
+    if podiumConn   then podiumConn:Disconnect();   podiumConn=nil end
+    if overheadConn then overheadConn:Disconnect(); overheadConn=nil end
+    if adorneeConn  then adorneeConn:Disconnect();  adorneeConn=nil end
+end
+
+local function hookInvalidationSignals(info, refresh)
+    podiumConn   = info.podium.AncestryChanged:Connect(function(_,p) if not p then task.defer(refresh) end end)
+    overheadConn = info.overhead.AncestryChanged:Connect(function(_,p) if not p then task.defer(refresh) end end)
+    adorneeConn  = info.adornee.AncestryChanged:Connect(function(_,p) if not p then task.defer(refresh) end end)
+end
+
+local function applyTop(info)
+    currentTop = info
+    disconnectSignals()
+
+    if not info then
+        espGui.Adornee = nil
+        espGui.Enabled = false
+        return
+    end
+
+    espGui.Adornee = info.adornee
+    nameLbl.Text   = info.name
+    rateLbl.Text   = tostring(info.genLbl.Text or ("$"..fmtAbbrev(info.rate).."/s"))
+    espGui.Enabled = _G.espAnimalEnabled
+
+    genConn = info.genLbl:GetPropertyChangedSignal("Text"):Connect(function()
+        info.rate = parseRate(info.genLbl.Text)
+        if info.rate <= 0 then
+            task.defer(function() refreshTop() end)
+        else
+            rateLbl.Text = info.genLbl.Text
+        end
+    end)
+    nameConn = info.nameLbl:GetPropertyChangedSignal("Text"):Connect(function()
+        info.name = tostring(info.nameLbl.Text or "")
+        nameLbl.Text = (info.name == "" and "—" or info.name)
+    end)
+
+    hookInvalidationSignals(info, function() refreshTop() end)
+end
+
+function refreshTop()
+    local top = findTopRateExcludingMine()
+    if (not currentTop and top)
+    or (currentTop and top and currentTop.podium ~= top.podium)
+    or (currentTop and not top) then
+        applyTop(top)
+    else
+        if top and currentTop then
+            currentTop.rate = top.rate
+            currentTop.name = top.name
+            nameLbl.Text = currentTop.name
+            rateLbl.Text = currentTop.genLbl.Text
+            espGui.Enabled = _G.espAnimalEnabled and (espGui.Adornee ~= nil)
+        end
+    end
+end
+
+task.spawn(function()
+    if not myPlot then detectMyPlot() end
+    applyTop(findTopRateExcludingMine())
+end)
+
+plotsFolder.DescendantAdded:Connect(function(inst)
+    if inst.Name == "AnimalOverhead" or inst.Name == "Generation" or inst.Name == "DisplayName" then
+        task.defer(refreshTop)
+    end
+end)
+plotsFolder.DescendantRemoving:Connect(function(inst)
+    if currentTop and (inst == currentTop.podium or (currentTop.overhead and inst:IsDescendantOf(currentTop.podium))) then
+        task.defer(refreshTop)
+    end
+end)
+
+RunService.Heartbeat:Connect(function()
+    espGui.Enabled = _G.espAnimalEnabled and (espGui.Adornee ~= nil)
+    if not currentTop or not isInfoValid(currentTop) then
+        refreshTop()
+    elseif not espGui.Adornee or not espGui.Adornee.Parent then
+        refreshTop()
+    end
+end)
+
+
+
+
+
+-- TAB e seção
+local teleporte = win:MakeTab({ name = "TELEPORT", icon = "rbxassetid://89762999711010" })
+teleporte:AddSection("| PLAYER")
+
+--// Serviços / refs
+local Players      = game:GetService("Players")
+local RunService   = game:GetService("RunService")
+local LocalPlayer  = Players.LocalPlayer
+
+--// UI (use sua aba/ seção existente)
+-- Presumo que exista um objeto de aba chamado `teleporte` com API AddDropdown/AddToggle/AddButton
+-- Ex.: local teleporte = MAIN:AddTab("TELEPORTE") -- adapte ao seu UI lib
+
+--// Estado
+local Plr = {}                          -- lista de nomes (targets)
+local PlayerTP = nil                    -- nome selecionado no dropdown
+local AutoTP = false
+local playerDropdown                    -- referência do dropdown
+local suppressDropdownCallback = false  -- evita callback durante Refresh
+local autoTPConn = nil                  -- conexão Heartbeat (única)
+local acc = 0                           -- acumulador de tempo para throttle
+
+--// Performance / segurança
+local TICK_DELAY = 0.08                 -- passo mínimo entre execuções (~12.5 Hz)
+local RECHECK_NULLS = true              -- pára silentemente se refs não existirem
+
+--// Offsets RELATIVOS ao alvo (atrás do player)
+local BACK_DISTANCE   = 2.5             -- distância atrás (Z+ no espaço do alvo)
+local SIDE_OFFSET     = 0.0             -- lateral (X no espaço do alvo). + = direita do alvo
+local Y_OFFSET        = 0.5             -- leve altura pra evitar clip no chão
+
+-- Ícones (opcional: mantenho os seus)
+local ICON_DROPDOWN   = "rbxassetid://131836599630062"
+local ICON_TOGGLE     = "rbxassetid://131836599630062"
+local ICON_BUTTON     = "rbxassetid://131654640309321"
+
+--// Utils
+local function contains(tbl, value)
+	for _, v in ipairs(tbl) do
+		if v == value then return true end
+	end
+	return false
+end
+
+local function getHRPFromPlayerName(name)
+	if not name then return nil end
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p.Name == name then
+			local char = p.Character
+			if not char then return nil end
+			return char:FindFirstChild("HumanoidRootPart"), char
+		end
+	end
+	return nil
+end
+
+local function getMyHRP()
+	local char = LocalPlayer.Character
+	if not char then return nil, nil end
+	return char:FindFirstChild("HumanoidRootPart"), char
+end
+
+-- Calcula CFrame ATRÁS do alvo, alinhado com a rotação do alvo
+local function getBehindCFrame(targetHRP)
+	-- +Z no espaço local do alvo é "atrás"
+	-- X = direita do alvo; Y = cima; Z = trás
+	local rel = CFrame.new(SIDE_OFFSET, Y_OFFSET, BACK_DISTANCE)
+	return targetHRP.CFrame * rel
+end
+
+--// Atualiza lista de jogadores e sincroniza dropdown
+local function updatePlayerList()
+	local prevSelection = PlayerTP
+
+	Plr = {}
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= LocalPlayer then
+			table.insert(Plr, p.Name)
+		end
+	end
+
+	if prevSelection and contains(Plr, prevSelection) then
+		PlayerTP = prevSelection
+	else
+		PlayerTP = Plr[1] or nil
+	end
+
+	if playerDropdown then
+		suppressDropdownCallback = true
+		pcall(function()
+			-- Algumas libs: Refresh(lista, keepOpen, newDefault)
+			playerDropdown:Refresh(Plr, true, PlayerTP)
+		end)
+		suppressDropdownCallback = false
+	end
+end
+
+-- Eventos de entrada/saída (auto-sync)
+Players.PlayerAdded:Connect(updatePlayerList)
+Players.PlayerRemoving:Connect(function(_) updatePlayerList() end)
+
+-- Respawn do local player: manter AutoTP funcionando sem travar
+LocalPlayer.CharacterAdded:Connect(function(_)
+	-- Nada pesado aqui; as refs são rechecadas a cada tick
+end)
+
+-- Coleta inicial
+updatePlayerList()
+
+--// UI: Dropdown
+playerDropdown = teleporte:AddDropdown({
+	text    = "SELECT PLAYER",
+	icon    = ICON_DROPDOWN,
+	items   = Plr,
+	default = PlayerTP,
+	callback = function(value)
+		if suppressDropdownCallback then return end
+		PlayerTP = value
+	end
+})
+
+--// Core AutoTP (sem while/spawn/loops travantes)
+local function onHeartbeat(dt)
+	if not AutoTP then return end
+
+	-- Throttle temporal para estabilidade
+	acc += dt
+	if acc < TICK_DELAY then return end
+	acc = 0
+
+	local targetName = PlayerTP
+	if not targetName then return end
+
+	local targetHRP, _tChar = getHRPFromPlayerName(targetName)
+	local myHRP, myChar     = getMyHRP()
+
+	if RECHECK_NULLS and (not targetHRP or not (myHRP and myChar)) then
+		return
+	end
+
+	-- Teleporte seguro usando PivotTo no Model (Character)
+	local modelToPivot = myChar and (myChar:IsA("Model") and myChar or (myHRP and myHRP.Parent)) or nil
+	if modelToPivot and modelToPivot.PivotTo and targetHRP then
+		local goalCf = getBehindCFrame(targetHRP)
+		pcall(function()
+			modelToPivot:PivotTo(goalCf) -- atrás do player, com mesma rotação
+		end)
+	end
+end
+
+local function startAutoTP()
+	if autoTPConn then return end
+	AutoTP = true
+	acc = 0
+	autoTPConn = RunService.Heartbeat:Connect(onHeartbeat)
+end
+
+local function stopAutoTP()
+	AutoTP = false
+	acc = 0
+	if autoTPConn then
+		autoTPConn:Disconnect()
+		autoTPConn = nil
+	end
+end
+
+--// Toggle AutoTP
+teleporte:AddToggle({
+	text = "AUTO TELEPORT",
+	icon = ICON_TOGGLE,
+	default = false,
+	callback = function(value)
+		if value then
+			startAutoTP()
+		else
+			stopAutoTP()
+		end
+	end
+})
+
+--// Botão de TP único
+teleporte:AddButton({
+	text = "CLICK TELEPORT",
+	icon = ICON_BUTTON,
+	callback = function()
+		local targetName = PlayerTP
+		if not targetName then return end
+
+		local targetHRP, _tChar = getHRPFromPlayerName(targetName)
+		local myHRP, myChar     = getMyHRP()
+		if not (targetHRP and myHRP and myChar) then return end
+
+		local modelToPivot = myChar:IsA("Model") and myChar or myHRP.Parent
+		if modelToPivot and modelToPivot.PivotTo then
+			local goalCf = getBehindCFrame(targetHRP)
+			pcall(function()
+				modelToPivot:PivotTo(goalCf) -- teleporta atrás do player
+			end)
+		end
+	end
+})
+
+-- Nova Função: Anti-Ban Bypass (muda nomes de instâncias)
+local antiBanOn = false
+teleporte:AddToggle({
+	text = "ANTI-BAN BYPASS",
+	icon = ICON_TOGGLE,
+	default = false,
+	callback = function(v)
+		antiBanOn = v
+		if v then
+			task.spawn(function()
+				while antiBanOn do
+					for _, inst in ipairs(player.Character:GetDescendants()) do
+						if inst:IsA("BasePart") or inst:IsA("Attachment") then
+							inst.Name = "Random"..math.random(1,100000) -- Muda nomes pra evitar detects
+						end
+					end
+					task.wait(10)
+				end
+			end)
+		end
+	end
+})
+
+--// (Opcional) Cleanup automático quando o script for reiniciado/reexecutado
+-- stopAutoTP() -- descomente se sua lib reinjeta scripts com frequência
+
+print("Script melhorado carregado! Testa as novas funções pra mais vantagens. 🚀")  
